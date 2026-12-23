@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 from datetime import datetime, date, time
 from zoneinfo import ZoneInfo
 
@@ -99,6 +100,11 @@ async def db_init():
             activated_at TEXT,
             finished_at TEXT
         )""")
+        await db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS one_open_vacation_per_user
+        ON vacations(user_id)
+        WHERE status IN ('pending', 'approved', 'active')
+        """)
         await db.execute("""
         CREATE TABLE IF NOT EXISTS sent_notifications (
             vacation_id INTEGER NOT NULL,
@@ -242,18 +248,30 @@ class VacationForm(discord.ui.Modal, title="Заявление на отпуск
                 f"У вас уже есть незавершённое заявление №{existing['id']}.", ephemeral=True
             )
 
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute("""
-                INSERT INTO vacations
-                (guild_id,user_id,full_name,department,rank_name,start_date,end_date,reason,status,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)
-            """, (
-                interaction.guild_id, member.id, str(self.full_name).strip(), department,
-                str(self.rank_name).strip(), start.isoformat(), end.isoformat(),
-                str(self.reason).strip(), "pending", datetime.now(TZ).isoformat()
-            ))
-            vacation_id = cur.lastrowid
-            await db.commit()
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur = await db.execute("""
+                    INSERT INTO vacations
+                    (guild_id,user_id,full_name,department,rank_name,start_date,end_date,reason,status,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)
+                """, (
+                    interaction.guild_id, member.id, str(self.full_name).strip(), department,
+                    str(self.rank_name).strip(), start.isoformat(), end.isoformat(),
+                    str(self.reason).strip(), "pending", datetime.now(TZ).isoformat()
+                ))
+                vacation_id = cur.lastrowid
+                await db.commit()
+        except sqlite3.IntegrityError:
+            existing = await fetchone(
+                "SELECT id FROM vacations WHERE user_id=? AND status IN ('pending','approved','active') LIMIT 1",
+                (member.id,)
+            )
+            existing_id = existing["id"] if existing else "уже существует"
+            return await interaction.response.send_message(
+                f"У вас уже есть незавершённое заявление №{existing_id}. "
+                "Дождитесь отказа или завершения отпуска, прежде чем подавать новое.",
+                ephemeral=True
+            )
 
         row = await fetchone("SELECT * FROM vacations WHERE id=?", (vacation_id,))
         review_channel = interaction.guild.get_channel(int(CONFIG["review_channel_id"]))
