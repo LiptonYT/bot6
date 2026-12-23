@@ -314,6 +314,16 @@ class ReviewView(discord.ui.View):
         super().__init__(timeout=None)
         self.vacation_id = vacation_id
 
+    @discord.ui.button(label="Отказать", style=discord.ButtonStyle.danger, emoji="❌", custom_id="karateli:reject")
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        row = await fetchone("SELECT * FROM vacations WHERE id=?", (self.vacation_id,))
+        if not row or row["status"] != "pending":
+            return await interaction.response.send_message("Заявление уже обработано.", ephemeral=True)
+        applicant = interaction.guild.get_member(int(row["user_id"]))
+        if not applicant or not can_review(interaction.user, applicant, row["department"]):
+            return await interaction.response.send_message("У вас нет полномочий для этого заявления.", ephemeral=True)
+        await interaction.response.send_modal(RejectForm(self.vacation_id))
+
     @discord.ui.button(label="Одобрить", style=discord.ButtonStyle.success, emoji="✅", custom_id="karateli:approve")
     async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
         row = await fetchone("SELECT * FROM vacations WHERE id=?", (self.vacation_id,))
