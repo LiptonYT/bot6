@@ -1,0 +1,43 @@
+{
+  "bot_token": "PASTE_BOT_TOKEN_HERE",
+  "guild_id": 1570095887911362890,
+  "timezone": "Europe/Moscow",
+  "panel_channel_id": 1576559336530911342,
+  "review_channel_id": 1570327069060243496,
+  "hr_audit_channel_id": 1570326173068566618,
+  "leave_role_id": 1576556880585560258,
+  "family_head_role_id": 1570121389329875095,
+  "family_deputy_role_id": 1570121556238274560,
+  "acting_head_role_id": 1584363891922698332,
+  "max_vacation_days": 30,
+  "departments": {
+    "ОВБ": {
+      "member_role_id": 1570120279454253236,
+      "head_role_id": 1572882314386481162,
+      "deputy_role_ids": [
+        1572882972598865930
+      ]
+    },
+    "ОО": {
+      "member_role_id": 1570120559662989352,
+      "head_role_id": 1572882844693569546,
+      "deputy_role_ids": [
+        1572883144728911872
+      ]
+    },
+    "ОК": {
+      "member_role_id": 1570120590684196916,
+      "head_role_id": 1570120590684196916,
+      "deputy_role_ids": [
+        1572883096208937031
+      ]
+    },
+    "ОЛС": {
+      "member_role_id": 1570565100622975066,
+      "head_role_id": 1570753586328244286,
+      "deputy_role_ids": [
+        1572883040257187891
+      ]
+    }
+  }
+}
