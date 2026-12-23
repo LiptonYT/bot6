@@ -458,6 +458,102 @@ async def end_vacation(interaction: discord.Interaction, user: discord.Member, r
     await interaction.response.send_message(f"Отпуск {user.mention} завершён.", ephemeral=True)
 
 
+@bot.tree.command(name="cancel-vacation", description="Cancel a pending or approved vacation application")
+@app_commands.describe(
+    application_id="Vacation application number",
+    reason="Reason for cancellation"
+)
+@app_commands.guild_only()
+async def cancel_vacation(
+    interaction: discord.Interaction,
+    application_id: int,
+    reason: str
+):
+    # Only the family head or family deputy may cancel a stuck application.
+    if not isinstance(interaction.user, discord.Member) or not family_head_or_deputy(interaction.user):
+        return await interaction.response.send_message(
+            "Эта команда доступна только главе семьи и заместителю главы семьи.",
+            ephemeral=True
+        )
+
+    row = await fetchone(
+        "SELECT * FROM vacations WHERE id=? AND guild_id=?",
+        (application_id, interaction.guild_id)
+    )
+    if not row:
+        return await interaction.response.send_message(
+            f"Заявление №{application_id} не найдено.",
+            ephemeral=True
+        )
+
+    if row["status"] not in ("pending", "approved", "active"):
+        return await interaction.response.send_message(
+            f"Заявление №{application_id} уже закрыто. Текущий статус: {row['status']}.",
+            ephemeral=True
+        )
+
+    member = interaction.guild.get_member(int(row["user_id"]))
+
+    # If an approved/active leave is cancelled, remove the leave role and restore nickname.
+    if member and row["status"] in ("approved", "active"):
+        leave_role = interaction.guild.get_role(int(CONFIG["leave_role_id"]))
+        try:
+            if leave_role and leave_role in member.roles:
+                await member.remove_roles(
+                    leave_role,
+                    reason=f"Отпуск №{application_id} отменён руководством"
+                )
+            await member.edit(
+                nick=row["original_nick"],
+                reason=f"Отпуск №{application_id} отменён руководством"
+            )
+        except discord.Forbidden:
+            return await interaction.response.send_message(
+                "Не удалось снять роль «Отпуск» или восстановить ник. "
+                "Проверь права бота и положение его роли. Заявление не отменено.",
+                ephemeral=True
+            )
+
+    await execute(
+        "UPDATE vacations SET status='cancelled', finished_at=? WHERE id=?",
+        (datetime.now(TZ).isoformat(), application_id)
+    )
+
+    audit = interaction.guild.get_channel(int(CONFIG["hr_audit_channel_id"]))
+    if audit:
+        embed = discord.Embed(
+            title=f"🗂️ Кадровый аудит — заявление №{application_id} отменено",
+            color=discord.Color.orange()
+        )
+        embed.add_field(name="Участник", value=f"<@{row['user_id']}> • {row['full_name']}", inline=False)
+        embed.add_field(name="Подразделение", value=row["department"], inline=True)
+        embed.add_field(name="Причина отмены", value=reason[:1024], inline=False)
+        embed.add_field(
+            name="Отменил",
+            value=f"<@{interaction.user.id}> • {interaction.user.display_name}",
+            inline=False
+        )
+        await audit.send(
+            content=f"Заявление №{application_id} отменено пользователем <@{interaction.user.id}>.",
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions(users=True, roles=False)
+        )
+
+    if member:
+        try:
+            await member.send(
+                f"ℹ️ Ваше заявление на отпуск №{application_id} отменено руководством.\n"
+                f"Причина: {reason}"
+            )
+        except discord.Forbidden:
+            pass
+
+    await interaction.response.send_message(
+        f"Заявление №{application_id} отменено. Участник сможет подать новое заявление.",
+        ephemeral=True
+    )
+
+
 async def finish_vacation(guild, row, member, reason="Плановое окончание"):
     leave_role = guild.get_role(int(CONFIG["leave_role_id"]))
     if leave_role and leave_role in member.roles:
