@@ -376,7 +376,7 @@ class ApplyView(discord.ui.View):
         await interaction.response.send_modal(VacationForm())
 
 
-@bot.tree.command(name="отпуск-панель", description="Опубликовать панель подачи заявлений")
+@bot.tree.command(name="vacation-panel", description="Publish the vacation application panel")
 @app_commands.guild_only()
 async def vacation_panel(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not family_head_or_deputy(interaction.user):
@@ -398,7 +398,7 @@ async def vacation_panel(interaction: discord.Interaction):
     await interaction.response.send_message("Панель опубликована.", ephemeral=True)
 
 
-@bot.tree.command(name="мой-отпуск", description="Посмотреть свои заявления")
+@bot.tree.command(name="my-vacation", description="View your vacation applications")
 @app_commands.guild_only()
 async def my_vacation(interaction: discord.Interaction):
     rows = await fetchall("SELECT * FROM vacations WHERE user_id=? ORDER BY id DESC LIMIT 10", (interaction.user.id,))
@@ -414,7 +414,7 @@ async def my_vacation(interaction: discord.Interaction):
     await interaction.response.send_message(embed=e, ephemeral=True)
 
 
-@bot.tree.command(name="отпуск-снять", description="Досрочно завершить отпуск участника")
+@bot.tree.command(name="end-vacation", description="End a member vacation early")
 @app_commands.describe(user="Участник", reason="Причина завершения")
 @app_commands.guild_only()
 async def end_vacation(interaction: discord.Interaction, user: discord.Member, reason: str):
