@@ -95,8 +95,22 @@ async def sheets_append(app_id, guild_id, user_id, event_type, stamp, details):
     except Exception:
         log.exception("Google Sheets append failed")
 
+def department_role_mapping():
+    """Return {role_id: department_name} from the nested config."""
+    result = {}
+    for name, item in CFG.get("departments", {}).items():
+        rid = item.get("department_role_id") or item.get("role")
+        if str(rid).isdigit():
+            result[int(rid)] = name
+    # Backward compatibility with older configs.
+    for rid, label in CFG.get("department_roles", {}).items():
+        if str(rid).isdigit():
+            result[int(rid)] = label
+    return result
+
+
 def role_name_for(member, mapping):
-    roles = {r.id: r.name for r in member.roles}
+    roles = {r.id for r in member.roles}
     for rid, label in mapping.items():
         try:
             if int(rid) in roles:
@@ -105,9 +119,71 @@ def role_name_for(member, mapping):
             continue
     return ""
 
+
+def get_department(member):
+    return role_name_for(member, department_role_mapping())
+
+
+def get_rank(member):
+    return role_name_for(member, CFG.get("rank_roles", {}))
+
+
+def all_lead_role_ids():
+    ids = set()
+    family = CFG.get("family_roles", {})
+    for key in ("family_head_role_id", "family_deputy_role_id", "temporary_family_head_role_id"):
+        value = family.get(key)
+        if str(value).isdigit():
+            ids.add(int(value))
+    for item in CFG.get("departments", {}).values():
+        for key in ("head_role_id", "deputy_role_id"):
+            value = item.get(key)
+            if str(value).isdigit():
+                ids.add(int(value))
+    ids.update(int(x) for x in CFG.get("lead_role_ids", []) if str(x).isdigit())
+    return ids
+
+
 def is_lead(member):
-    allowed = set(int(x) for x in CFG.get("lead_role_ids", []) if str(x).isdigit())
-    return member.guild_permissions.administrator or any(r.id in allowed for r in member.roles)
+    return member.guild_permissions.administrator or any(r.id in all_lead_role_ids() for r in member.roles)
+
+
+def approval_mentions(member):
+    """Build the reviewer mentions according to the applicant's leadership role."""
+    family = CFG.get("family_roles", {})
+    family_head = family.get("family_head_role_id")
+    family_deputy = family.get("family_deputy_role_id")
+    temp_head = family.get("temporary_family_head_role_id")
+    dept_name = get_department(member)
+    dept = CFG.get("departments", {}).get(dept_name, {})
+    dept_head = dept.get("head_role_id")
+    dept_deputy = dept.get("deputy_role_id")
+    role_ids = {r.id for r in member.roles}
+
+    def has(value):
+        return str(value).isdigit() and int(value) in role_ids
+
+    # A department head's own application goes to family leadership.
+    if has(dept_head):
+        selected = [family_head, family_deputy]
+    # A deputy department head's application goes to their department head
+    # and family leadership.
+    elif has(dept_deputy):
+        selected = [dept_head, family_head, family_deputy]
+    else:
+        selected = [dept_head, dept_deputy, family_head, family_deputy]
+
+    # Temporary family head is included as a substitute approver where relevant.
+    if has(family_head):
+        selected = [temp_head]
+    elif has(family_deputy):
+        selected = [family_head, temp_head]
+
+    unique = []
+    for value in selected:
+        if str(value).isdigit() and int(value) not in unique:
+            unique.append(int(value))
+    return " ".join(f"<@&{rid}>" for rid in unique)
 
 def parse_date(s):
     return datetime.strptime(s, "%d.%m.%Y").date()
@@ -242,8 +318,8 @@ class ApplicationModal(discord.ui.Modal, title="Заявление на отпу
             pending = c.execute("SELECT id FROM applications WHERE guild_id=? AND user_id=? AND status='pending'", (member.guild.id, member.id)).fetchone()
         if active or pending:
             await interaction.response.send_message("У тебя уже есть активный отпуск или заявление на рассмотрении.", ephemeral=True); return
-        dept = role_name_for(member, CFG.get("department_roles", {})) or "Не определено"
-        rank = role_name_for(member, CFG.get("rank_roles", {})) or "Не определено"
+        dept = get_department(member) or "Не определено"
+        rank = get_rank(member) or "Не определено"
         created = now().isoformat()
         with db() as c:
             cur = c.execute("""INSERT INTO applications(guild_id,user_id,game_nick,department,rank_name,reason,start_at,end_at,status,created_at)
@@ -257,7 +333,7 @@ class ApplicationModal(discord.ui.Modal, title="Заявление на отпу
         channel = bot.get_channel(channel_id)
         if channel:
             embed = app_embed(app, member)
-            await channel.send(embed=embed, view=ReviewView(app_id))
+            await channel.send(content=approval_mentions(member), embed=embed, view=ReviewView(app_id), allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
         await interaction.response.send_message(f"Заявление №{app_id} отправлено руководству семьи.", ephemeral=True)
 
 def app_embed(app, member=None):
@@ -405,9 +481,9 @@ async def on_member_remove(member):
 
 @bot.event
 async def on_member_update(before, after):
-    dept = role_name_for(after, CFG.get("department_roles", {})) or "Не определено"
-    rank = role_name_for(after, CFG.get("rank_roles", {})) or "Не определено"
-    if dept != role_name_for(before, CFG.get("department_roles", {})) or rank != role_name_for(before, CFG.get("rank_roles", {})):
+    dept = get_department(after) or "Не определено"
+    rank = get_rank(after) or "Не определено"
+    if dept != (get_department(before) or "Не определено") or rank != (get_rank(before) or "Не определено"):
         with db() as c:
             c.execute("""INSERT INTO members(guild_id,user_id,department,rank_name) VALUES(?,?,?,?)
                          ON CONFLICT(guild_id,user_id) DO UPDATE SET department=excluded.department, rank_name=excluded.rank_name""",
@@ -446,11 +522,11 @@ async def vacation_admin(interaction: discord.Interaction):
         await interaction.response.send_message("Доступ только для руководства семьи.", ephemeral=True); return
     await interaction.response.send_message("**КАРАТЕЛИ | ПАНЕЛЬ РУКОВОДСТВА**", view=AdminPanel(), ephemeral=True)
 
-@bot.tree.command(name="vacation_setup", description="Опубликовать публичную панель отпусков")
+@bot.tree.command(name="vacation-panel", description="Опубликовать публичную панель отпусков")
 @app_commands.checks.has_permissions(administrator=True)
-async def vacation_setup(interaction: discord.Interaction):
-    await interaction.channel.send("**КАРАТЕЛИ | СИСТЕМА ОТПУСКОВ**\nДля подачи заявления нажмите кнопку ниже.", view=VacationPanel())
-    await interaction.response.send_message("Панель опубликована.", ephemeral=True)
+async def vacation_panel(interaction: discord.Interaction):
+    await interaction.channel.send("**💀 КАРАТЕЛИ | СИСТЕМА ОТПУСКОВ**\nДля подачи заявления нажмите кнопку ниже.", view=VacationPanel())
+    await interaction.response.send_message("Панель отпусков опубликована.", ephemeral=True)
 
 @bot.tree.error
 async def on_app_command_error(interaction, error):

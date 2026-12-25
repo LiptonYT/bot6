@@ -1,18 +1,108 @@
 {
-  "discord_token": "PASTE_DISCORD_BOT_TOKEN_HERE",
+  "discord_token": "ВСТАВЬ_ТОКЕН_БОТА",
   "timezone": "Europe/Moscow",
   "database": "data/vacations.sqlite3",
   "google_sheet_id": "1NOOIGs3CQ4uyr_tULiczo6BZ1sop8i8671O5NmioWGY",
   "google_worksheet": "История отпусков",
   "google_credentials": "credentials/google_credentials.json",
-  "vacation_role_id": 0,
+  "vacation_role_id": 1576556880585560258,
   "vacation_role_name": "Отпуск",
   "vacation_nickname_prefix": "Отпуск",
-  "review_channel_id": 0,
-  "lead_role_ids": [],
-  "department_roles": {},
-  "rank_roles": {},
+  "review_channel_id": 1576559336530911342,
+  "family_roles": {
+    "family_head_role_id": 1570121389329875095,
+    "family_deputy_role_id": 1570121556238274560,
+    "temporary_family_head_role_id": 1584363891922698332
+  },
+  "departments": {
+    "ОВБ": {
+      "department_role_id": 1570120279454253236,
+      "head_role_id": 1572882314386481162,
+      "deputy_role_id": 1572882972598865930
+    },
+    "ОО": {
+      "department_role_id": 1570120559662989352,
+      "head_role_id": 1572882844693569546,
+      "deputy_role_id": 1572883144728911872
+    },
+    "ОК": {
+      "department_role_id": 1570120590684196916,
+      "head_role_id": 1572882670596390982,
+      "deputy_role_id": 1572883096208937031
+    },
+    "ОЛС": {
+      "department_role_id": 1570565100622975066,
+      "head_role_id": 1570753586328244286,
+      "deputy_role_id": 1572883040257187891
+    }
+  },
+  "rank_roles": {
+    "Стажёр": 1570115599286272211,
+    "Приближённый": 1570750313965686854,
+    "Свой человек": 1570115175649120376,
+    "Проверенный": 1570114790389719040,
+    "Доверенный": 1570114266126749896,
+    "Общак": 1570113657809936454,
+    "Решала": 1570113102408720464,
+    "Смотрящий": 1571004794024239225,
+    "Старший смотрящий": 1570112443072647231,
+    "Авторитет": 1570111811527647394,
+    "Старший авторитет": 1570111199637672026,
+    "Правая рука": 1570109741001211904,
+    "Советник": 1570109624328261763,
+    "Казначей": 1570109429456703681,
+    "Управляющий общаком": 1570109212418248724,
+    "Главный смотрящий": 1570109097913753651,
+    "Младший заместитель": 1570108977151475782,
+    "Старший заместитель": 1570752059634876487,
+    "Первый заместитель": 1570752156007407666,
+    "Заместитель основателя": 1570106139255771168
+  },
+  "approval_rules": {
+    "employee": [
+      "family_head",
+      "family_deputy",
+      "department_head",
+      "department_deputy"
+    ],
+    "department_head": [
+      "family_head",
+      "family_deputy"
+    ],
+    "department_deputy": [
+      "department_head",
+      "family_head",
+      "family_deputy"
+    ],
+    "family_deputy": [
+      "family_head",
+      "temporary_family_head"
+    ],
+    "family_head": [
+      "temporary_family_head"
+    ]
+  },
+  "temporary_head_notify_all": false,
   "min_vacation_days": 1,
   "max_vacation_days": 30,
-  "warning_hours": 12
+  "warning_hours": 12,
+  "department_roles": {
+    "1570120279454253236": "ОВБ",
+    "1570120559662989352": "ОО",
+    "1570120590684196916": "ОК",
+    "1570565100622975066": "ОЛС"
+  },
+  "lead_role_ids": [
+    1570121389329875095,
+    1570121556238274560,
+    1570753586328244286,
+    1572882314386481162,
+    1572882670596390982,
+    1572882844693569546,
+    1572882972598865930,
+    1572883040257187891,
+    1572883096208937031,
+    1572883144728911872,
+    1584363891922698332
+  ]
 }
