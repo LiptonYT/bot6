@@ -244,8 +244,8 @@ class DatePicker(discord.ui.View):
 
     def build(self):
         self.clear_items()
-        self.add_item(CalendarYear(self.year), row=0)
-        self.add_item(CalendarMonth(self.year, self.month), row=1)
+        self.add_item(CalendarYear(self.year))
+        self.add_item(CalendarMonth(self.year, self.month))
         self.add_item(CalendarDay(self.year, self.month, self.owner_id, self.stage, self.selected_start, 1, 25))
         days_in_month = calendar.monthrange(self.year, self.month)[1]
         if days_in_month > 25:
@@ -412,13 +412,25 @@ class ApplicationModal(discord.ui.Modal, title="Заявление на отпу
             await channel.send(content=approval_mentions(member), embed=embed, view=ReviewView(app_id), allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
         await interaction.response.send_message(f"Заявление №{app_id} отправлено руководству семьи.", ephemeral=True)
 
+def status_label(status):
+    return {
+        "pending": "🟡 На рассмотрении",
+        "approved": "🟢 Одобрено",
+        "active": "🏖️ В отпуске",
+        "rejected": "🔴 Отказано",
+        "cancelled": "⚪ Отменено",
+        "completed": "✅ Завершено",
+        "interrupted": "↩️ Прервано"
+    }.get(status, "На рассмотрении")
+
+
 def app_embed(app, member=None):
     e = discord.Embed(title=f"Заявление на отпуск №{app['id']}", color=0xA92C32)
     e.add_field(name="Сотрудник", value=f"{member.mention if member else app['user_id']} · {app['game_nick']}", inline=False)
     e.add_field(name="Подразделение / звание", value=f"{app['department']} / {app['rank_name']}", inline=False)
     e.add_field(name="Период", value=f"{datetime.fromisoformat(app['start_at']).strftime('%d.%m.%Y')} — {datetime.fromisoformat(app['end_at']).strftime('%d.%m.%Y')}", inline=False)
     e.add_field(name="Причина", value=app["reason"][:1024], inline=False)
-    e.add_field(name="Статус", value=app["status"], inline=True)
+    e.add_field(name="Статус", value=status_label(app["status"]), inline=True)
     return e
 
 class ReviewView(discord.ui.View):
@@ -471,20 +483,22 @@ async def decide(interaction, app_id, approve, reject_reason=""):
         await interaction.message.edit(embed=app_embed(app, member), view=None)
 
 class VacationPanel(discord.ui.View):
-    @discord.ui.button(label="Подать заявление", style=discord.ButtonStyle.danger, emoji="📝")
+    def __init__(self):
+        super().__init__(timeout=None)
+    @discord.ui.button(label="Подать заявление", style=discord.ButtonStyle.danger, emoji="📝", custom_id="karateli:panel:apply")
     async def apply(self, interaction, button):
         v = DatePicker(interaction.user.id)
         await interaction.response.send_message(embed=calendar_text(v.year,v.month,"start"), view=v, ephemeral=True)
-    @discord.ui.button(label="Мои заявления", style=discord.ButtonStyle.secondary, emoji="📄")
+    @discord.ui.button(label="Мои заявления", style=discord.ButtonStyle.secondary, emoji="📄", custom_id="karateli:panel:mine")
     async def mine(self, interaction, button):
         with db() as c:
             rows = c.execute("SELECT * FROM applications WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 10",
                              (interaction.guild.id, interaction.user.id)).fetchall()
         if not rows:
             await interaction.response.send_message("Заявлений пока нет.", ephemeral=True); return
-        lines = [f"**№{r['id']}** — {r['status']} · {datetime.fromisoformat(r['start_at']).strftime('%d.%m.%Y')}–{datetime.fromisoformat(r['end_at']).strftime('%d.%m.%Y')}" for r in rows]
+        lines = [f"**№{r['id']}** — {status_label(r['status'])} · {datetime.fromisoformat(r['start_at']).strftime('%d.%m.%Y')}–{datetime.fromisoformat(r['end_at']).strftime('%d.%m.%Y')}" for r in rows]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
-    @discord.ui.button(label="Мой отпуск", style=discord.ButtonStyle.success, emoji="🏖️")
+    @discord.ui.button(label="Мой отпуск", style=discord.ButtonStyle.success, emoji="🏖️", custom_id="karateli:panel:current")
     async def current(self, interaction, button):
         with db() as c:
             r = c.execute("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='active' ORDER BY id DESC LIMIT 1",
@@ -534,6 +548,9 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 @bot.event
 async def on_ready():
     init_db()
+    if not getattr(bot, "_panel_view_registered", False):
+        bot.add_view(VacationPanel())
+        bot._panel_view_registered = True
     if not getattr(bot, "_synced", False):
         try:
             await bot.tree.sync()
@@ -629,7 +646,7 @@ async def on_app_command_error(interaction, error):
 def main():
     init_db()
     token = os.getenv("DISCORD_TOKEN") or CFG.get("discord_token")
-    if not token or token == "PASTE_DISCORD_BOT_TOKEN_HERE":
+    if not token or token in ("PASTE_DISCORD_BOT_TOKEN_HERE", "ВСТАВЬ_ТОКЕН_БОТА"):
         raise RuntimeError("Укажи DISCORD_TOKEN в переменных окружения Bothost или config.json.")
     bot.run(token)
 
