@@ -240,13 +240,16 @@ class DatePicker(discord.ui.View):
         today = now().date()
         self.year = year or today.year
         self.month = month or today.month
-        self.message = None
         self.build()
 
     def build(self):
         self.clear_items()
-        self.add_item(CalendarMonth(self.year, self.month))
-        self.add_item(CalendarDay(self.year, self.month, self.owner_id, self.stage, self.selected_start))
+        self.add_item(CalendarYear(self.year), row=0)
+        self.add_item(CalendarMonth(self.year, self.month), row=1)
+        self.add_item(CalendarDay(self.year, self.month, self.owner_id, self.stage, self.selected_start, 1, 25))
+        days_in_month = calendar.monthrange(self.year, self.month)[1]
+        if days_in_month > 25:
+            self.add_item(CalendarDay(self.year, self.month, self.owner_id, self.stage, self.selected_start, 26, days_in_month))
         self.add_item(CalendarNav(-1, self.year, self.month, self.owner_id, self.stage, self.selected_start))
         self.add_item(CalendarNav(1, self.year, self.month, self.owner_id, self.stage, self.selected_start))
 
@@ -256,52 +259,125 @@ class DatePicker(discord.ui.View):
             return False
         return True
 
-class CalendarMonth(discord.ui.Select):
-    def __init__(self, year, month):
-        options = [discord.SelectOption(label=f"{calendar.month_name[m]}", value=str(m), default=(m==month)) for m in range(1,13)]
-        super().__init__(placeholder=f"Месяц {month:02d}.{year}", options=options, row=0)
-        self.year = year
+
+class CalendarYear(discord.ui.Select):
+    def __init__(self, year):
+        current_year = now().year
+        years = range(current_year, current_year + 11)
+        options = [
+            discord.SelectOption(label=str(y), value=str(y), default=(y == year))
+            for y in years
+        ]
+        # If a saved/current selection is outside the normal range, include it.
+        if year not in years:
+            options.append(discord.SelectOption(label=str(year), value=str(year), default=True))
+        super().__init__(placeholder=f"Год: {year}", options=options[:25], row=0)
+
     async def callback(self, interaction):
         v = self.view
-        v.month = int(self.values[0]); v.build()
-        await interaction.response.edit_message(content=calendar_text(v.year, v.month, v.stage), view=v)
+        v.year = int(self.values[0])
+        v.build()
+        await interaction.response.edit_message(
+            embed=calendar_text(v.year, v.month, v.stage, v.selected_start), view=v
+        )
+
+
+class CalendarMonth(discord.ui.Select):
+    def __init__(self, year, month):
+        options = [discord.SelectOption(label=MONTHS_RU[m-1], value=str(m), default=(m == month)) for m in range(1, 13)]
+        super().__init__(placeholder=f"Месяц: {MONTHS_RU[month-1]}", options=options, row=1)
+        self.year = year
+
+    async def callback(self, interaction):
+        v = self.view
+        v.month = int(self.values[0])
+        v.build()
+        await interaction.response.edit_message(embed=calendar_text(v.year, v.month, v.stage, v.selected_start), view=v)
+
 
 class CalendarDay(discord.ui.Select):
-    def __init__(self, year, month, owner_id, stage, selected_start):
+    def __init__(self, year, month, owner_id, stage, selected_start, first_day=1, last_day=25):
         days = calendar.monthrange(year, month)[1]
-        opts = [discord.SelectOption(label=f"{d:02d}", value=str(d)) for d in range(1, days+1)]
-        super().__init__(placeholder="Выбери день", options=opts, row=1)
+        last = min(last_day, days)
+        opts = [
+            discord.SelectOption(label=f"{d:02d}", value=str(d))
+            for d in range(first_day, last + 1)
+        ]
+        super().__init__(
+            placeholder="Выбери день (1–25)" if first_day == 1 else "Выбери день (26–31)",
+            options=opts,
+            row=2 if first_day == 1 else 3
+        )
         self.year, self.month, self.stage, self.selected_start = year, month, stage, selected_start
+
     async def callback(self, interaction):
         chosen = date(self.year, self.month, int(self.values[0]))
         if chosen < now().date():
-            await interaction.response.send_message("Нельзя выбрать дату в прошлом.", ephemeral=True); return
+            await interaction.response.send_message("Нельзя выбрать дату в прошлом.", ephemeral=True)
+            return
         if self.stage == "start":
             view = DatePicker(interaction.user.id, "end", chosen)
-            await interaction.response.edit_message(content=calendar_text(view.year, view.month, "end", chosen), view=view)
+            await interaction.response.edit_message(
+                embed=calendar_text(view.year, view.month, "end", chosen), view=view
+            )
         else:
             if not self.selected_start or chosen < self.selected_start:
-                await interaction.response.send_message("Дата окончания не может быть раньше начала.", ephemeral=True); return
-            if (chosen - self.selected_start).days + 1 > int(CFG.get("max_vacation_days", 30)):
-                await interaction.response.send_message("Максимальная продолжительность — 30 дней.", ephemeral=True); return
+                await interaction.response.send_message("Дата окончания не может быть раньше начала.", ephemeral=True)
+                return
+            days_count = (chosen - self.selected_start).days + 1
+            if days_count < int(CFG.get("min_vacation_days", 1)):
+                await interaction.response.send_message("Минимальная продолжительность — 1 день.", ephemeral=True)
+                return
+            if days_count > int(CFG.get("max_vacation_days", 30)):
+                await interaction.response.send_message("Максимальная продолжительность — 30 дней.", ephemeral=True)
+                return
             modal = ApplicationModal(self.selected_start, chosen)
             await interaction.response.send_modal(modal)
 
+
 class CalendarNav(discord.ui.Button):
     def __init__(self, delta, year, month, owner_id, stage, selected_start):
-        super().__init__(label="←" if delta < 0 else "→", style=discord.ButtonStyle.secondary, row=2)
+        super().__init__(label="←" if delta < 0 else "→", style=discord.ButtonStyle.secondary, row=4)
         self.delta, self.year, self.month, self.stage, self.selected_start = delta, year, month, stage, selected_start
+
     async def callback(self, interaction):
-        m = self.month + self.delta; y = self.year
-        if m < 1: m=12; y-=1
-        if m > 12: m=1; y+=1
+        m = self.month + self.delta
+        y = self.year
+        if m < 1:
+            m = 12
+            y -= 1
+        if m > 12:
+            m = 1
+            y += 1
+        if y < now().year:
+            y = now().year
+            m = now().month
         v = DatePicker(interaction.user.id, self.stage, self.selected_start, y, m)
-        await interaction.response.edit_message(content=calendar_text(y,m,self.stage,self.selected_start), view=v)
+        await interaction.response.edit_message(
+            embed=calendar_text(y, m, self.stage, self.selected_start), view=v
+        )
+
+MONTHS_RU = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+              "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"]
 
 def calendar_text(y, m, stage, start=None):
-    label = "начала" if stage=="start" else "окончания"
-    extra = f"\nДата начала: {start.strftime('%d.%m.%Y')}" if start else ""
-    return f"**Выбор даты {label} отпуска**\n{calendar.month_name[m]} {y}{extra}\nВыбери месяц и день в меню."
+    title = "Выбери начало отпуска" if stage == "start" else "Выбери окончание отпуска"
+    embed = discord.Embed(
+        title=f"💀 КАРАТЕЛИ | {title}",
+        description=(
+            f"**{MONTHS_RU[m-1]} {y}**\\n"
+            "━━━━━━━━━━━━━━━━━━━━\\n"
+            "1. Выбери месяц в первом списке.\\n"
+            "2. Выбери нужный день в списке ниже.\\n"
+            "3. Для перехода между месяцами используй стрелки."
+        ),
+        color=discord.Color.from_rgb(145, 24, 35)
+    )
+    if start:
+        embed.add_field(name="📅 Дата начала", value=start.strftime("%d.%m.%Y"), inline=True)
+    embed.add_field(name="⏳ Продолжительность", value="От 1 до 30 дней", inline=True)
+    embed.set_footer(text="КАРАТЕЛИ • Система отпусков")
+    return embed
 
 class ApplicationModal(discord.ui.Modal, title="Заявление на отпуск"):
     game_nick = discord.ui.TextInput(label="Игровой ник (Имя Фамилия)", max_length=64)
@@ -398,7 +474,7 @@ class VacationPanel(discord.ui.View):
     @discord.ui.button(label="Подать заявление", style=discord.ButtonStyle.danger, emoji="📝")
     async def apply(self, interaction, button):
         v = DatePicker(interaction.user.id)
-        await interaction.response.send_message(calendar_text(v.year,v.month,"start"), view=v, ephemeral=True)
+        await interaction.response.send_message(embed=calendar_text(v.year,v.month,"start"), view=v, ephemeral=True)
     @discord.ui.button(label="Мои заявления", style=discord.ButtonStyle.secondary, emoji="📄")
     async def mine(self, interaction, button):
         with db() as c:
@@ -525,7 +601,20 @@ async def vacation_admin(interaction: discord.Interaction):
 @bot.tree.command(name="vacation-panel", description="Опубликовать публичную панель отпусков")
 @app_commands.checks.has_permissions(administrator=True)
 async def vacation_panel(interaction: discord.Interaction):
-    await interaction.channel.send("**💀 КАРАТЕЛИ | СИСТЕМА ОТПУСКОВ**\nДля подачи заявления нажмите кнопку ниже.", view=VacationPanel())
+    panel = discord.Embed(
+        title="💀 КАРАТЕЛИ | ОТПУСКА",
+        description=(
+            "Официальная система подачи и учёта отпусков семьи.\\n\\n"
+            "Выбери действие с помощью кнопок ниже."
+        ),
+        color=discord.Color.from_rgb(105, 12, 25)
+    )
+    panel.add_field(name="📝 Подать заявление", value="Выбери даты в календаре и заполни форму заявления.", inline=False)
+    panel.add_field(name="📄 Мои заявления", value="Проверь статус и историю своих заявлений.", inline=True)
+    panel.add_field(name="🏖️ Мой отпуск", value="Посмотри действующий отпуск и оформи досрочный выход.", inline=True)
+    panel.add_field(name="📌 Правила отпуска", value="От 1 до 30 дней. Продление оформляется отдельным заявлением.", inline=False)
+    panel.set_footer(text="КАРАТЕЛИ • Руководство семьи")
+    await interaction.channel.send(embed=panel, view=VacationPanel())
     await interaction.response.send_message("Панель отпусков опубликована.", ephemeral=True)
 
 @bot.tree.error
