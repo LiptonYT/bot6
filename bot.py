@@ -365,10 +365,10 @@ def calendar_text(y, m, stage, start=None):
     embed = discord.Embed(
         title=f"💀 КАРАТЕЛИ | {title}",
         description=(
-            f"**{MONTHS_RU[m-1]} {y}**\\n"
-            "━━━━━━━━━━━━━━━━━━━━\\n"
-            "1. Выбери месяц в первом списке.\\n"
-            "2. Выбери нужный день в списке ниже.\\n"
+            f"**{MONTHS_RU[m-1]} {y}**\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "1. Выбери месяц в первом списке.\n"
+            "2. Выбери нужный день в списке ниже.\n"
             "3. Для перехода между месяцами используй стрелки."
         ),
         color=discord.Color.from_rgb(145, 24, 35)
@@ -604,7 +604,7 @@ async def vacation_panel(interaction: discord.Interaction):
     panel = discord.Embed(
         title="💀 КАРАТЕЛИ | ОТПУСКА",
         description=(
-            "Официальная система подачи и учёта отпусков семьи.\\n\\n"
+            "Официальная система подачи и учёта отпусков семьи.\n\n"
             "Выбери действие с помощью кнопок ниже."
         ),
         color=discord.Color.from_rgb(105, 12, 25)
