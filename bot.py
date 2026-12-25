@@ -1,654 +1,472 @@
-import asyncio
-import json
-import logging
-import os
-import sqlite3
-from datetime import datetime, date, time
+import os, json, sqlite3, asyncio, logging, calendar
+from datetime import datetime, date, time, timedelta
 from zoneinfo import ZoneInfo
 
-import aiosqlite
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-with open(os.path.join(BASE_DIR, "config.json"), "r", encoding="utf-8") as f:
-    CONFIG = json.load(f)
+BASE = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(BASE, "config.json"), "r", encoding="utf-8") as f:
+    CFG = json.load(f)
 
-TOKEN = os.getenv("DISCORD_BOT_TOKEN") or CONFIG.get("bot_token")
-TZ = ZoneInfo(CONFIG.get("timezone", "Europe/Moscow"))
-DB_PATH = os.path.join(BASE_DIR, "data", "vacations.sqlite3")
+TZ = ZoneInfo(CFG.get("timezone", "Europe/Moscow"))
+DB_PATH = os.path.join(BASE, CFG.get("database", "data/vacations.sqlite3"))
+LOG_PATH = os.path.join(BASE, "logs/bot.log")
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.FileHandler(LOG_PATH, encoding="utf-8"), logging.StreamHandler()]
+)
+log = logging.getLogger("karateli-vacation")
+
+def now():
+    return datetime.now(TZ)
+
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+def init_db():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS applications(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL,
+          user_id INTEGER NOT NULL, game_nick TEXT NOT NULL, department TEXT,
+          rank_name TEXT, reason TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending', reviewer_id INTEGER, reviewer_name TEXT,
+          created_at TEXT NOT NULL, original_nick TEXT, vacation_role_added INTEGER DEFAULT 0,
+          source TEXT DEFAULT 'application'
+        );
+        CREATE TABLE IF NOT EXISTS events(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, application_id INTEGER, guild_id INTEGER,
+          user_id INTEGER, event_type TEXT, event_at TEXT, details TEXT
+        );
+        CREATE TABLE IF NOT EXISTS members(
+          guild_id INTEGER, user_id INTEGER, original_nick TEXT, last_seen_nick TEXT,
+          department TEXT, rank_name TEXT, PRIMARY KEY(guild_id,user_id)
+        );
+        """)
+        c.commit()
+
+def add_event(app_id, guild_id, user_id, event_type, details=""):
+    stamp = now().isoformat()
+    with db() as c:
+        c.execute("INSERT INTO events(application_id,guild_id,user_id,event_type,event_at,details) VALUES(?,?,?,?,?,?)",
+                  (app_id, guild_id, user_id, event_type, stamp, details))
+        c.commit()
+    asyncio.create_task(sheets_append(app_id, guild_id, user_id, event_type, stamp, details))
+
+async def sheets_append(app_id, guild_id, user_id, event_type, stamp, details):
+    try:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        key_path = os.path.join(BASE, CFG.get("google_credentials", "credentials/google_credentials.json"))
+        if not os.path.exists(key_path):
+            log.info("Google credentials not installed; Sheets sync skipped.")
+            return
+        scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+        creds = Credentials.from_service_account_file(key_path, scopes=scopes)
+        gc = gspread.authorize(creds)
+        sh = gc.open_by_key(CFG["google_sheet_id"])
+        ws = sh.worksheet(CFG.get("google_worksheet", "История отпусков"))
+        app = None
+        if app_id:
+            with db() as c:
+                app = c.execute("SELECT * FROM applications WHERE id=?", (app_id,)).fetchone()
+        guild = bot.get_guild(guild_id) if guild_id else None
+        member = guild.get_member(user_id) if guild and user_id else None
+        user_text = str(member) if member else str(user_id or "")
+        row = [
+            f"EV-{int(datetime.now().timestamp()*1000)}", stamp, app_id or "",
+            str(user_id or ""), user_text,
+            app["game_nick"] if app else "", app["department"] if app else "",
+            app["rank_name"] if app else "", event_type,
+            app["created_at"] if app else "", app["start_at"] if app else "",
+            app["end_at"] if app else "", "", app["reason"] if app else "",
+            app["status"] if app else "", app["reviewer_name"] if app else "",
+            "", "", "", details, "", ""
+        ]
+        await asyncio.to_thread(ws.append_row, row, value_input_option="USER_ENTERED")
+    except Exception:
+        log.exception("Google Sheets append failed")
+
+def role_name_for(member, mapping):
+    roles = {r.id: r.name for r in member.roles}
+    for rid, label in mapping.items():
+        try:
+            if int(rid) in roles:
+                return label
+        except (ValueError, TypeError):
+            continue
+    return ""
+
+def is_lead(member):
+    allowed = set(int(x) for x in CFG.get("lead_role_ids", []) if str(x).isdigit())
+    return member.guild_permissions.administrator or any(r.id in allowed for r in member.roles)
+
+def parse_date(s):
+    return datetime.strptime(s, "%d.%m.%Y").date()
+
+async def apply_vacation(member, app):
+    guild = member.guild
+    role_id = int(CFG.get("vacation_role_id", 0) or 0)
+    role = guild.get_role(role_id) if role_id else discord.utils.get(guild.roles, name=CFG.get("vacation_role_name", "Отпуск"))
+    if role and role not in member.roles:
+        await member.add_roles(role, reason=f"Отпуск по заявлению №{app['id']}")
+    old_nick = member.nick or member.name
+    # Keep the first known nickname for correct restoration.
+    with db() as c:
+        row = c.execute("SELECT original_nick FROM members WHERE guild_id=? AND user_id=?", (guild.id, member.id)).fetchone()
+        original = row["original_nick"] if row and row["original_nick"] else old_nick
+        c.execute("""INSERT INTO members(guild_id,user_id,original_nick,last_seen_nick,department,rank_name)
+                     VALUES(?,?,?,?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET
+                     last_seen_nick=excluded.last_seen_nick, department=excluded.department, rank_name=excluded.rank_name""",
+                  (guild.id, member.id, original, member.nick or member.name, app["department"], app["rank_name"]))
+        c.commit()
+    prefix = CFG.get("vacation_nickname_prefix", "Отпуск")
+    target = f"{prefix} {app['game_nick']}".strip()[:32]
+    await member.edit(nick=target, reason=f"Отпуск по заявлению №{app['id']}")
+    with db() as c:
+        c.execute("UPDATE applications SET original_nick=?, vacation_role_added=1 WHERE id=?", (original, app["id"]))
+        c.commit()
+
+async def end_vacation(member, app, reason):
+    guild = member.guild
+    role_id = int(CFG.get("vacation_role_id", 0) or 0)
+    role = guild.get_role(role_id) if role_id else discord.utils.get(guild.roles, name=CFG.get("vacation_role_name", "Отпуск"))
+    if role and role in member.roles:
+        await member.remove_roles(role, reason=reason)
+    with db() as c:
+        row = c.execute("SELECT original_nick FROM members WHERE guild_id=? AND user_id=?", (guild.id, member.id)).fetchone()
+        original = row["original_nick"] if row else None
+    if original:
+        try:
+            await member.edit(nick=original, reason=reason)
+        except discord.Forbidden:
+            log.warning("Cannot restore nickname for %s", member.id)
+    with db() as c:
+        c.execute("UPDATE applications SET status='completed' WHERE id=?", (app["id"],))
+        c.execute("UPDATE members SET original_nick=NULL WHERE guild_id=? AND user_id=?", (guild.id, member.id))
+        c.commit()
+    add_event(app["id"], guild.id, member.id, reason, "Отпуск завершён; роль и никнейм восстановлены.")
+
+class DatePicker(discord.ui.View):
+    def __init__(self, owner_id, stage="start", selected_start=None, year=None, month=None):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self.stage = stage
+        self.selected_start = selected_start
+        today = now().date()
+        self.year = year or today.year
+        self.month = month or today.month
+        self.message = None
+        self.build()
+
+    def build(self):
+        self.clear_items()
+        self.add_item(CalendarMonth(self.year, self.month))
+        self.add_item(CalendarDay(self.year, self.month, self.owner_id, self.stage, self.selected_start))
+        self.add_item(CalendarNav(-1, self.year, self.month, self.owner_id, self.stage, self.selected_start))
+        self.add_item(CalendarNav(1, self.year, self.month, self.owner_id, self.stage, self.selected_start))
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Эта форма принадлежит другому сотруднику.", ephemeral=True)
+            return False
+        return True
+
+class CalendarMonth(discord.ui.Select):
+    def __init__(self, year, month):
+        options = [discord.SelectOption(label=f"{calendar.month_name[m]}", value=str(m), default=(m==month)) for m in range(1,13)]
+        super().__init__(placeholder=f"Месяц {month:02d}.{year}", options=options, row=0)
+        self.year = year
+    async def callback(self, interaction):
+        v = self.view
+        v.month = int(self.values[0]); v.build()
+        await interaction.response.edit_message(content=calendar_text(v.year, v.month, v.stage), view=v)
+
+class CalendarDay(discord.ui.Select):
+    def __init__(self, year, month, owner_id, stage, selected_start):
+        days = calendar.monthrange(year, month)[1]
+        opts = [discord.SelectOption(label=f"{d:02d}", value=str(d)) for d in range(1, days+1)]
+        super().__init__(placeholder="Выбери день", options=opts, row=1)
+        self.year, self.month, self.stage, self.selected_start = year, month, stage, selected_start
+    async def callback(self, interaction):
+        chosen = date(self.year, self.month, int(self.values[0]))
+        if chosen < now().date():
+            await interaction.response.send_message("Нельзя выбрать дату в прошлом.", ephemeral=True); return
+        if self.stage == "start":
+            view = DatePicker(interaction.user.id, "end", chosen)
+            await interaction.response.edit_message(content=calendar_text(view.year, view.month, "end", chosen), view=view)
+        else:
+            if not self.selected_start or chosen < self.selected_start:
+                await interaction.response.send_message("Дата окончания не может быть раньше начала.", ephemeral=True); return
+            if (chosen - self.selected_start).days + 1 > int(CFG.get("max_vacation_days", 30)):
+                await interaction.response.send_message("Максимальная продолжительность — 30 дней.", ephemeral=True); return
+            modal = ApplicationModal(self.selected_start, chosen)
+            await interaction.response.send_modal(modal)
+
+class CalendarNav(discord.ui.Button):
+    def __init__(self, delta, year, month, owner_id, stage, selected_start):
+        super().__init__(label="←" if delta < 0 else "→", style=discord.ButtonStyle.secondary, row=2)
+        self.delta, self.year, self.month, self.stage, self.selected_start = delta, year, month, stage, selected_start
+    async def callback(self, interaction):
+        m = self.month + self.delta; y = self.year
+        if m < 1: m=12; y-=1
+        if m > 12: m=1; y+=1
+        v = DatePicker(interaction.user.id, self.stage, self.selected_start, y, m)
+        await interaction.response.edit_message(content=calendar_text(y,m,self.stage,self.selected_start), view=v)
+
+def calendar_text(y, m, stage, start=None):
+    label = "начала" if stage=="start" else "окончания"
+    extra = f"\nДата начала: {start.strftime('%d.%m.%Y')}" if start else ""
+    return f"**Выбор даты {label} отпуска**\n{calendar.month_name[m]} {y}{extra}\nВыбери месяц и день в меню."
+
+class ApplicationModal(discord.ui.Modal, title="Заявление на отпуск"):
+    game_nick = discord.ui.TextInput(label="Игровой ник (Имя Фамилия)", max_length=64)
+    reason = discord.ui.TextInput(label="Причина отпуска", style=discord.TextStyle.paragraph, max_length=500)
+    def __init__(self, start, end):
+        super().__init__()
+        self.start, self.end = start, end
+    async def on_submit(self, interaction):
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            await interaction.response.send_message("Подача доступна на сервере.", ephemeral=True); return
+        with db() as c:
+            active = c.execute("SELECT id FROM applications WHERE guild_id=? AND user_id=? AND status IN ('approved','active')", (member.guild.id, member.id)).fetchone()
+            pending = c.execute("SELECT id FROM applications WHERE guild_id=? AND user_id=? AND status='pending'", (member.guild.id, member.id)).fetchone()
+        if active or pending:
+            await interaction.response.send_message("У тебя уже есть активный отпуск или заявление на рассмотрении.", ephemeral=True); return
+        dept = role_name_for(member, CFG.get("department_roles", {})) or "Не определено"
+        rank = role_name_for(member, CFG.get("rank_roles", {})) or "Не определено"
+        created = now().isoformat()
+        with db() as c:
+            cur = c.execute("""INSERT INTO applications(guild_id,user_id,game_nick,department,rank_name,reason,start_at,end_at,status,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (member.guild.id, member.id, str(self.game_nick), dept, rank, str(self.reason),
+                 datetime.combine(self.start,time.min,TZ).isoformat(), datetime.combine(self.end,time.max,TZ).isoformat(), "pending", created))
+            app_id = cur.lastrowid; c.commit()
+            app = c.execute("SELECT * FROM applications WHERE id=?", (app_id,)).fetchone()
+        add_event(app_id, member.guild.id, member.id, "Подача заявления", str(self.reason))
+        channel_id = int(CFG.get("review_channel_id", 0) or 0)
+        channel = bot.get_channel(channel_id)
+        if channel:
+            embed = app_embed(app, member)
+            await channel.send(embed=embed, view=ReviewView(app_id))
+        await interaction.response.send_message(f"Заявление №{app_id} отправлено руководству семьи.", ephemeral=True)
+
+def app_embed(app, member=None):
+    e = discord.Embed(title=f"Заявление на отпуск №{app['id']}", color=0xA92C32)
+    e.add_field(name="Сотрудник", value=f"{member.mention if member else app['user_id']} · {app['game_nick']}", inline=False)
+    e.add_field(name="Подразделение / звание", value=f"{app['department']} / {app['rank_name']}", inline=False)
+    e.add_field(name="Период", value=f"{datetime.fromisoformat(app['start_at']).strftime('%d.%m.%Y')} — {datetime.fromisoformat(app['end_at']).strftime('%d.%m.%Y')}", inline=False)
+    e.add_field(name="Причина", value=app["reason"][:1024], inline=False)
+    e.add_field(name="Статус", value=app["status"], inline=True)
+    return e
+
+class ReviewView(discord.ui.View):
+    def __init__(self, app_id):
+        super().__init__(timeout=None)
+        self.app_id = app_id
+    async def interaction_check(self, interaction):
+        if not is_lead(interaction.user):
+            await interaction.response.send_message("Рассматривать заявления может только руководство семьи.", ephemeral=True); return False
+        return True
+    @discord.ui.button(label="Одобрить", style=discord.ButtonStyle.success, custom_id="karateli:approve")
+    async def approve(self, interaction, button):
+        await decide(interaction, self.app_id, True)
+    @discord.ui.button(label="Отказать", style=discord.ButtonStyle.danger, custom_id="karateli:reject")
+    async def reject(self, interaction, button):
+        await interaction.response.send_modal(RejectModal(self.app_id))
+
+class RejectModal(discord.ui.Modal, title="Причина отказа"):
+    reason = discord.ui.TextInput(label="Укажи причину отказа", style=discord.TextStyle.paragraph, max_length=500)
+    def __init__(self, app_id):
+        super().__init__(); self.app_id=app_id
+    async def on_submit(self, interaction):
+        await decide(interaction, self.app_id, False, str(self.reason))
+
+async def decide(interaction, app_id, approve, reject_reason=""):
+    with db() as c:
+        app = c.execute("SELECT * FROM applications WHERE id=?", (app_id,)).fetchone()
+        if not app or app["status"] != "pending":
+            await interaction.response.send_message("Заявление уже обработано или не найдено.", ephemeral=True); return
+        c.execute("UPDATE applications SET status=?, reviewer_id=?, reviewer_name=? WHERE id=?",
+                  ("approved" if approve else "rejected", interaction.user.id, str(interaction.user), app_id))
+        c.commit()
+        app = c.execute("SELECT * FROM applications WHERE id=?", (app_id,)).fetchone()
+    add_event(app_id, app["guild_id"], app["user_id"], "Одобрение" if approve else "Отказ", reject_reason or str(interaction.user))
+    guild = interaction.guild
+    member = guild.get_member(app["user_id"]) if guild else None
+    if approve and member:
+        await apply_vacation(member, app)
+        with db() as c:
+            c.execute("UPDATE applications SET status='active' WHERE id=?", (app_id,)); c.commit()
+        add_event(app_id, guild.id, member.id, "Начало отпуска", "Роль и никнейм изменены автоматически.")
+    try:
+        user = await bot.fetch_user(app["user_id"])
+        msg = f"Твоё заявление №{app_id} одобрено." if approve else f"Твоё заявление №{app_id} отклонено. Причина: {reject_reason}"
+        await user.send(msg)
+    except Exception:
+        pass
+    await interaction.response.send_message("Решение сохранено.", ephemeral=True)
+    if interaction.message:
+        await interaction.message.edit(embed=app_embed(app, member), view=None)
+
+class VacationPanel(discord.ui.View):
+    @discord.ui.button(label="Подать заявление", style=discord.ButtonStyle.danger, emoji="📝")
+    async def apply(self, interaction, button):
+        v = DatePicker(interaction.user.id)
+        await interaction.response.send_message(calendar_text(v.year,v.month,"start"), view=v, ephemeral=True)
+    @discord.ui.button(label="Мои заявления", style=discord.ButtonStyle.secondary, emoji="📄")
+    async def mine(self, interaction, button):
+        with db() as c:
+            rows = c.execute("SELECT * FROM applications WHERE guild_id=? AND user_id=? ORDER BY id DESC LIMIT 10",
+                             (interaction.guild.id, interaction.user.id)).fetchall()
+        if not rows:
+            await interaction.response.send_message("Заявлений пока нет.", ephemeral=True); return
+        lines = [f"**№{r['id']}** — {r['status']} · {datetime.fromisoformat(r['start_at']).strftime('%d.%m.%Y')}–{datetime.fromisoformat(r['end_at']).strftime('%d.%m.%Y')}" for r in rows]
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+    @discord.ui.button(label="Мой отпуск", style=discord.ButtonStyle.success, emoji="🏖️")
+    async def current(self, interaction, button):
+        with db() as c:
+            r = c.execute("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='active' ORDER BY id DESC LIMIT 1",
+                          (interaction.guild.id, interaction.user.id)).fetchone()
+        if not r:
+            await interaction.response.send_message("Активного отпуска нет.", ephemeral=True); return
+        await interaction.response.send_message(embed=app_embed(r, interaction.user), view=EarlyEndView(r["id"]), ephemeral=True)
+
+class EarlyEndView(discord.ui.View):
+    def __init__(self, app_id):
+        super().__init__(timeout=600); self.app_id=app_id
+    @discord.ui.button(label="Завершить отпуск досрочно", style=discord.ButtonStyle.danger)
+    async def end(self, interaction, button):
+        with db() as c:
+            app = c.execute("SELECT * FROM applications WHERE id=? AND user_id=? AND status='active'",
+                            (self.app_id, interaction.user.id)).fetchone()
+        if not app:
+            await interaction.response.send_message("Активный отпуск не найден.", ephemeral=True); return
+        guild = interaction.guild; member = guild.get_member(interaction.user.id)
+        if member:
+            await end_vacation(member, app, "Досрочное завершение")
+        await interaction.response.send_message("Отпуск завершён досрочно.", ephemeral=True)
+
+class AdminPanel(discord.ui.View):
+    @discord.ui.button(label="Активные отпуска", style=discord.ButtonStyle.success)
+    async def active(self, interaction, button):
+        if not is_lead(interaction.user):
+            await interaction.response.send_message("Недостаточно прав.", ephemeral=True); return
+        with db() as c:
+            rows = c.execute("SELECT * FROM applications WHERE guild_id=? AND status='active' ORDER BY end_at",
+                             (interaction.guild.id,)).fetchall()
+        text = "\n".join([f"№{r['id']} · <@{r['user_id']}> · до {datetime.fromisoformat(r['end_at']).strftime('%d.%m.%Y')}" for r in rows]) or "Активных отпусков нет."
+        await interaction.response.send_message(text[:1900], ephemeral=True)
+    @discord.ui.button(label="Ожидающие заявления", style=discord.ButtonStyle.primary)
+    async def pending(self, interaction, button):
+        if not is_lead(interaction.user):
+            await interaction.response.send_message("Недостаточно прав.", ephemeral=True); return
+        with db() as c:
+            rows = c.execute("SELECT * FROM applications WHERE guild_id=? AND status='pending' ORDER BY id", (interaction.guild.id,)).fetchall()
+        text = "\n".join([f"№{r['id']} · <@{r['user_id']}> · {r['game_nick']}" for r in rows]) or "Ожидающих заявлений нет."
+        await interaction.response.send_message(text[:1900], ephemeral=True)
 
 intents = discord.Intents.default()
 intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("karateli-vacations")
-
-
-def role_ids(member: discord.Member) -> set[int]:
-    return {r.id for r in member.roles}
-
-
-def has(member: discord.Member, role_id) -> bool:
-    return bool(role_id) and int(role_id) in role_ids(member)
-
-
-def department_for(member: discord.Member):
-    matches = []
-    for name, cfg in CONFIG["departments"].items():
-        member_role = cfg.get("member_role_id")
-        leadership_roles = [cfg.get("head_role_id"), *cfg.get("deputy_role_ids", [])]
-        valid_roles = {int(x) for x in [member_role, *leadership_roles] if x}
-        if role_ids(member).intersection(valid_roles):
-            matches.append(name)
-    if len(matches) == 1:
-        return matches[0]
-    return None
-
-
-def department_approver_role_ids(department: str) -> set[int]:
-    cfg = CONFIG["departments"][department]
-    ids = [cfg.get("head_role_id"), *cfg.get("deputy_role_ids", [])]
-    return {int(x) for x in ids if x}
-
-
-def family_head_or_deputy(member: discord.Member) -> bool:
-    return has(member, CONFIG["family_head_role_id"]) or has(member, CONFIG["family_deputy_role_id"])
-
-
-def can_review(reviewer: discord.Member, applicant: discord.Member, department: str) -> bool:
-    if reviewer.id == applicant.id:
-        return False
-
-    # Заместитель главы семьи: только глава семьи или временный начальник.
-    if has(applicant, CONFIG["family_deputy_role_id"]):
-        return has(reviewer, CONFIG["family_head_role_id"]) or has(reviewer, CONFIG["acting_head_role_id"])
-
-    # Начальник подразделения: глава семьи или заместитель главы семьи.
-    head_id = CONFIG["departments"][department].get("head_role_id")
-    if head_id and has(applicant, head_id):
-        return family_head_or_deputy(reviewer)
-
-    # Обычный сотрудник: руководство только его отдела; глава/замглавы семьи также имеют право.
-    return bool(role_ids(reviewer).intersection(department_approver_role_ids(department))) or family_head_or_deputy(reviewer)
-
-
-def fmt_date(value: str) -> str:
-    return date.fromisoformat(value).strftime("%d.%m.%Y")
-
-
-async def db_init():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS vacations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            guild_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            full_name TEXT NOT NULL,
-            department TEXT NOT NULL,
-            rank_name TEXT NOT NULL,
-            start_date TEXT NOT NULL,
-            end_date TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            status TEXT NOT NULL,
-            original_nick TEXT,
-            reviewer_id INTEGER,
-            review_message_id INTEGER,
-            created_at TEXT NOT NULL,
-            activated_at TEXT,
-            finished_at TEXT
-        )""")
-        await db.execute("""
-        CREATE UNIQUE INDEX IF NOT EXISTS one_open_vacation_per_user
-        ON vacations(user_id)
-        WHERE status IN ('pending', 'approved', 'active')
-        """)
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS sent_notifications (
-            vacation_id INTEGER NOT NULL,
-            event_key TEXT NOT NULL,
-            sent_at TEXT NOT NULL,
-            PRIMARY KEY(vacation_id, event_key)
-        )""")
-        await db.commit()
-
-
-async def fetchone(query, params=()):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(query, params)
-        return await cur.fetchone()
-
-
-async def fetchall(query, params=()):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute(query, params)
-        return await cur.fetchall()
-
-
-async def execute(query, params=()):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(query, params)
-        await db.commit()
-
-
-async def notify_once(guild: discord.Guild, row, event_key: str, message: str):
-    already = await fetchone(
-        "SELECT 1 FROM sent_notifications WHERE vacation_id=? AND event_key=?",
-        (row["id"], event_key)
-    )
-    if already:
-        return
-    member = guild.get_member(int(row["user_id"]))
-    if member:
-        try:
-            await member.send(message)
-        except discord.Forbidden:
-            log.warning("DM unavailable for user %s", member.id)
-    await execute(
-        "INSERT OR IGNORE INTO sent_notifications(vacation_id,event_key,sent_at) VALUES(?,?,?)",
-        (row["id"], event_key, datetime.now(TZ).isoformat())
-    )
-
-
-def application_embed(row, status="На рассмотрении"):
-    e = discord.Embed(
-        title=f"🏖️ Заявление на отпуск №{row['id']}",
-        color=discord.Color.from_rgb(185, 28, 28)
-    )
-    e.add_field(name="Имя и фамилия", value=row["full_name"], inline=True)
-    e.add_field(name="Подразделение", value=row["department"], inline=True)
-    e.add_field(name="Текущее звание", value=row["rank_name"], inline=True)
-    e.add_field(name="Дата начала", value=fmt_date(row["start_date"]), inline=True)
-    e.add_field(name="Дата окончания", value=fmt_date(row["end_date"]), inline=True)
-    e.add_field(name="Причина", value=row["reason"], inline=False)
-    e.add_field(name="Заявитель", value=f"<@{row['user_id']}>", inline=True)
-    e.add_field(name="Статус", value=status, inline=True)
-    e.set_footer(text="ПГО «Каратели» • Кадровая система")
-    return e
-
-
-def audit_embed(row, reviewer: discord.Member, status: str):
-    e = discord.Embed(
-        title=f"📁 Кадровый аудит — отпуск {status}",
-        color=discord.Color.green() if status == "одобрен" else discord.Color.red()
-    )
-    e.add_field(name="Заявление", value=f"№{row['id']}", inline=True)
-    e.add_field(name="Участник", value=f"<@{row['user_id']}> • {row['full_name']}", inline=False)
-    e.add_field(name="Подразделение", value=row["department"], inline=True)
-    e.add_field(name="Звание", value=row["rank_name"], inline=True)
-    e.add_field(name="Начало", value=fmt_date(row["start_date"]), inline=True)
-    e.add_field(name="Окончание", value=fmt_date(row["end_date"]), inline=True)
-    e.add_field(name="Причина", value=row["reason"], inline=False)
-    e.add_field(name="Одобрил", value=f"<@{reviewer.id}> • {reviewer.display_name}", inline=False)
-    e.set_footer(text="ПГО «Каратели» • Кадровый аудит")
-    return e
-
-
-async def notify_approvers(guild: discord.Guild, applicant: discord.Member, department: str):
-    cfg = CONFIG["departments"][department]
-    ids = []
-    if has(applicant, CONFIG["family_deputy_role_id"]):
-        ids = [CONFIG.get("family_head_role_id"), CONFIG.get("acting_head_role_id")]
-    elif cfg.get("head_role_id") and has(applicant, cfg["head_role_id"]):
-        ids = [CONFIG.get("family_head_role_id"), CONFIG.get("family_deputy_role_id")]
-    else:
-        ids = [cfg.get("head_role_id"), *cfg.get("deputy_role_ids", [])]
-    mentions = []
-    for rid in ids:
-        if rid:
-            mentions.append(f"<@&{int(rid)}>")
-    return " ".join(dict.fromkeys(mentions))
-
-
-class VacationForm(discord.ui.Modal, title="Заявление на отпуск"):
-    full_name = discord.ui.TextInput(label="Имя и фамилия", placeholder="Иванов Степан", max_length=80)
-    rank_name = discord.ui.TextInput(label="Текущее звание", placeholder="Ваше звание", max_length=80)
-    start_date = discord.ui.TextInput(label="Дата начала (ДД.ММ.ГГГГ)", placeholder="24.12.2026", max_length=10)
-    end_date = discord.ui.TextInput(label="Дата окончания (ДД.ММ.ГГГГ)", placeholder="30.12.2026", max_length=10)
-    reason = discord.ui.TextInput(label="Причина отпуска", style=discord.TextStyle.paragraph, max_length=500)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        member = interaction.user
-        if not isinstance(member, discord.Member):
-            return await interaction.response.send_message("Форма доступна только на сервере.", ephemeral=True)
-
-        department = department_for(member)
-        if not department:
-            return await interaction.response.send_message(
-                "Не удалось определить ваше подразделение. Проверьте Discord-роли: должна быть ровно одна роль подразделения.",
-                ephemeral=True
-            )
-
-        try:
-            start = datetime.strptime(str(self.start_date).strip(), "%d.%m.%Y").date()
-            end = datetime.strptime(str(self.end_date).strip(), "%d.%m.%Y").date()
-        except ValueError:
-            return await interaction.response.send_message("Неверный формат даты. Используйте ДД.ММ.ГГГГ.", ephemeral=True)
-
-        today = datetime.now(TZ).date()
-        if start < today:
-            return await interaction.response.send_message("Дата начала не может быть в прошлом.", ephemeral=True)
-        if end < start:
-            return await interaction.response.send_message("Дата окончания не может быть раньше даты начала.", ephemeral=True)
-        if (end - start).days + 1 > int(CONFIG.get("max_vacation_days", 30)):
-            return await interaction.response.send_message(
-                f"Максимальный срок отпуска — {CONFIG.get('max_vacation_days', 30)} дней.", ephemeral=True
-            )
-
-        existing = await fetchone(
-            "SELECT id FROM vacations WHERE user_id=? AND status IN ('pending','approved','active') LIMIT 1",
-            (member.id,)
-        )
-        if existing:
-            return await interaction.response.send_message(
-                f"У вас уже есть незавершённое заявление №{existing['id']}.", ephemeral=True
-            )
-
-        try:
-            async with aiosqlite.connect(DB_PATH) as db:
-                cur = await db.execute("""
-                    INSERT INTO vacations
-                    (guild_id,user_id,full_name,department,rank_name,start_date,end_date,reason,status,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)
-                """, (
-                    interaction.guild_id, member.id, str(self.full_name).strip(), department,
-                    str(self.rank_name).strip(), start.isoformat(), end.isoformat(),
-                    str(self.reason).strip(), "pending", datetime.now(TZ).isoformat()
-                ))
-                vacation_id = cur.lastrowid
-                await db.commit()
-        except sqlite3.IntegrityError:
-            existing = await fetchone(
-                "SELECT id FROM vacations WHERE user_id=? AND status IN ('pending','approved','active') LIMIT 1",
-                (member.id,)
-            )
-            existing_id = existing["id"] if existing else "уже существует"
-            return await interaction.response.send_message(
-                f"У вас уже есть незавершённое заявление №{existing_id}. "
-                "Дождитесь отказа или завершения отпуска, прежде чем подавать новое.",
-                ephemeral=True
-            )
-
-        row = await fetchone("SELECT * FROM vacations WHERE id=?", (vacation_id,))
-        review_channel = interaction.guild.get_channel(int(CONFIG["review_channel_id"]))
-        if not review_channel:
-            await execute("UPDATE vacations SET status='cancelled' WHERE id=?", (vacation_id,))
-            return await interaction.response.send_message("Канал рассмотрения не найден.", ephemeral=True)
-
-        mentions = await notify_approvers(interaction.guild, member, department)
-        try:
-            msg = await review_channel.send(
-                content=mentions,
-                embed=application_embed(row),
-                view=ReviewView(vacation_id),
-                allowed_mentions=discord.AllowedMentions(roles=True, users=False)
-            )
-        except discord.Forbidden:
-            await execute("UPDATE vacations SET status='cancelled' WHERE id=?", (vacation_id,))
-            return await interaction.response.send_message("У бота нет прав писать в канал рассмотрения.", ephemeral=True)
-
-        await execute("UPDATE vacations SET review_message_id=? WHERE id=?", (msg.id, vacation_id))
-        await interaction.response.send_message(
-            f"✅ Заявление №{vacation_id} отправлено на рассмотрение руководству {department}.",
-            ephemeral=True
-        )
-
-
-class RejectForm(discord.ui.Modal, title="Отказ в отпуске"):
-    reason = discord.ui.TextInput(label="Причина отказа", style=discord.TextStyle.paragraph, max_length=500)
-
-    def __init__(self, vacation_id: int):
-        super().__init__()
-        self.vacation_id = vacation_id
-
-    async def on_submit(self, interaction: discord.Interaction):
-        row = await fetchone("SELECT * FROM vacations WHERE id=?", (self.vacation_id,))
-        if not row or row["status"] != "pending":
-            return await interaction.response.send_message("Заявление уже обработано.", ephemeral=True)
-        applicant = interaction.guild.get_member(int(row["user_id"]))
-        if not applicant or not can_review(interaction.user, applicant, row["department"]):
-            return await interaction.response.send_message("У вас нет полномочий для этого заявления.", ephemeral=True)
-        await execute(
-            "UPDATE vacations SET status='rejected', reviewer_id=? WHERE id=?",
-            (interaction.user.id, self.vacation_id)
-        )
-        e = application_embed(row, "Отказано")
-        e.add_field(name="Рассмотрел", value=f"<@{interaction.user.id}> • {interaction.user.display_name}", inline=False)
-        e.add_field(name="Причина отказа", value=str(self.reason), inline=False)
-        await interaction.message.edit(embed=e, view=None)
-        await interaction.response.send_message("Заявление отклонено.", ephemeral=True)
-        try:
-            await applicant.send(f"❌ Ваше заявление на отпуск №{row['id']} отклонено.\nПричина: {self.reason}")
-        except discord.Forbidden:
-            pass
-
-
-class ReviewView(discord.ui.View):
-    def __init__(self, vacation_id: int):
-        super().__init__(timeout=None)
-        self.vacation_id = vacation_id
-
-    @discord.ui.button(label="Отказать", style=discord.ButtonStyle.danger, emoji="❌", custom_id="karateli:reject")
-    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
-        row = await fetchone("SELECT * FROM vacations WHERE id=?", (self.vacation_id,))
-        if not row or row["status"] != "pending":
-            return await interaction.response.send_message("Заявление уже обработано.", ephemeral=True)
-        applicant = interaction.guild.get_member(int(row["user_id"]))
-        if not applicant or not can_review(interaction.user, applicant, row["department"]):
-            return await interaction.response.send_message("У вас нет полномочий для этого заявления.", ephemeral=True)
-        await interaction.response.send_modal(RejectForm(self.vacation_id))
-
-    @discord.ui.button(label="Одобрить", style=discord.ButtonStyle.success, emoji="✅", custom_id="karateli:approve")
-    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
-        row = await fetchone("SELECT * FROM vacations WHERE id=?", (self.vacation_id,))
-        if not row or row["status"] != "pending":
-            return await interaction.response.send_message("Заявление уже обработано.", ephemeral=True)
-        applicant = interaction.guild.get_member(int(row["user_id"]))
-        if not applicant or not can_review(interaction.user, applicant, row["department"]):
-            return await interaction.response.send_message("У вас нет полномочий для этого заявления.", ephemeral=True)
-
-        original_nick = applicant.nick
-        await execute(
-            "UPDATE vacations SET status='approved', original_nick=?, reviewer_id=? WHERE id=?",
-            (original_nick, interaction.user.id, self.vacation_id)
-        )
-        updated = await fetchone("SELECT * FROM vacations WHERE id=?", (self.vacation_id,))
-        e = application_embed(updated, "Одобрено")
-        e.add_field(name="Одобрил", value=f"<@{interaction.user.id}> • {interaction.user.display_name}", inline=False)
-        await interaction.message.edit(embed=e, view=None)
-
-        audit = interaction.guild.get_channel(int(CONFIG["hr_audit_channel_id"]))
-        if audit:
-            await audit.send(
-                content=f"Отпуск одобрил: <@{interaction.user.id}>",
-                embed=audit_embed(updated, interaction.user, "одобрен"),
-                allowed_mentions=discord.AllowedMentions(users=True, roles=False)
-            )
-
-        await interaction.response.send_message("Заявление одобрено. Участник получит уведомления.", ephemeral=True)
-        try:
-            await applicant.send(
-                f"✅ Ваше заявление на отпуск №{updated['id']} одобрено!\n"
-                f"Подразделение: {updated['department']}\n"
-                f"Период: {fmt_date(updated['start_date'])} — {fmt_date(updated['end_date'])}\n"
-                f"Одобрил: {interaction.user.display_name}.\n"
-                "Напоминаем: во время отпуска запрещено находиться в игре RMRP."
-            )
-        except discord.Forbidden:
-            pass
-
-
-class ApplyView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(label="Подать заявление", style=discord.ButtonStyle.danger, emoji="🏖️", custom_id="karateli:apply")
-    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.user, discord.Member):
-            return await interaction.response.send_message("Недоступно.", ephemeral=True)
-        if not department_for(interaction.user):
-            return await interaction.response.send_message(
-                "Не удалось определить отдел по вашим Discord-ролям. Обратитесь к руководству.",
-                ephemeral=True
-            )
-        existing = await fetchone(
-            "SELECT id FROM vacations WHERE user_id=? AND status IN ('pending','approved','active') LIMIT 1",
-            (interaction.user.id,)
-        )
-        if existing:
-            return await interaction.response.send_message(f"У вас уже есть заявление №{existing['id']}.", ephemeral=True)
-        await interaction.response.send_modal(VacationForm())
-
-
-@bot.tree.command(name="vacation-panel", description="Publish the vacation application panel")
-@app_commands.guild_only()
-async def vacation_panel(interaction: discord.Interaction):
-    if not isinstance(interaction.user, discord.Member) or not family_head_or_deputy(interaction.user):
-        return await interaction.response.send_message("Команда доступна руководству семьи.", ephemeral=True)
-    channel = interaction.guild.get_channel(int(CONFIG["panel_channel_id"]))
-    if not channel:
-        return await interaction.response.send_message("Канал подачи не найден.", ephemeral=True)
-    embed = discord.Embed(
-        title="🏖️ ПГО «Каратели» — заявления на отпуск",
-        description=(
-            "Нажмите кнопку ниже и заполните заявление.\n\n"
-            "**Важно:** отпуск действует только при отсутствии в игре RMRP. "
-            "Нахождение на сервере во время отпуска является нарушением."
-        ),
-        color=discord.Color.from_rgb(185, 28, 28)
-    )
-    embed.set_footer(text="Кадровая система • ПГО «Каратели»")
-    await channel.send(embed=embed, view=ApplyView())
-    await interaction.response.send_message("Панель опубликована.", ephemeral=True)
-
-
-@bot.tree.command(name="my-vacation", description="View your vacation applications")
-@app_commands.guild_only()
-async def my_vacation(interaction: discord.Interaction):
-    rows = await fetchall("SELECT * FROM vacations WHERE user_id=? ORDER BY id DESC LIMIT 10", (interaction.user.id,))
-    if not rows:
-        return await interaction.response.send_message("У вас пока нет заявлений.", ephemeral=True)
-    e = discord.Embed(title="🏖️ Мои заявления", color=discord.Color.red())
-    for r in rows:
-        e.add_field(
-            name=f"№{r['id']} • {r['status']}",
-            value=f"{r['department']} • {r['rank_name']}\n{fmt_date(r['start_date'])} — {fmt_date(r['end_date'])}",
-            inline=False
-        )
-    await interaction.response.send_message(embed=e, ephemeral=True)
-
-
-@bot.tree.command(name="end-vacation", description="End a member vacation early")
-@app_commands.describe(user="Участник", reason="Причина завершения")
-@app_commands.guild_only()
-async def end_vacation(interaction: discord.Interaction, user: discord.Member, reason: str):
-    row = await fetchone(
-        "SELECT * FROM vacations WHERE user_id=? AND status IN ('approved','active') ORDER BY id DESC LIMIT 1",
-        (user.id,)
-    )
-    if not row:
-        return await interaction.response.send_message("У участника нет действующего отпуска.", ephemeral=True)
-    if not isinstance(interaction.user, discord.Member) or not can_review(interaction.user, user, row["department"]):
-        return await interaction.response.send_message("У вас нет полномочий.", ephemeral=True)
-    await finish_vacation(interaction.guild, row, user, reason)
-    await interaction.response.send_message(f"Отпуск {user.mention} завершён.", ephemeral=True)
-
-
-@bot.tree.command(name="cancel-vacation", description="Cancel a pending or approved vacation application")
-@app_commands.describe(
-    application_id="Vacation application number",
-    reason="Reason for cancellation"
-)
-@app_commands.guild_only()
-async def cancel_vacation(
-    interaction: discord.Interaction,
-    application_id: int,
-    reason: str
-):
-    # Only the family head or family deputy may cancel a stuck application.
-    if not isinstance(interaction.user, discord.Member) or not family_head_or_deputy(interaction.user):
-        return await interaction.response.send_message(
-            "Эта команда доступна только главе семьи и заместителю главы семьи.",
-            ephemeral=True
-        )
-
-    row = await fetchone(
-        "SELECT * FROM vacations WHERE id=? AND guild_id=?",
-        (application_id, interaction.guild_id)
-    )
-    if not row:
-        return await interaction.response.send_message(
-            f"Заявление №{application_id} не найдено.",
-            ephemeral=True
-        )
-
-    if row["status"] not in ("pending", "approved", "active"):
-        return await interaction.response.send_message(
-            f"Заявление №{application_id} уже закрыто. Текущий статус: {row['status']}.",
-            ephemeral=True
-        )
-
-    member = interaction.guild.get_member(int(row["user_id"]))
-
-    # If an approved/active leave is cancelled, remove the leave role and restore nickname.
-    if member and row["status"] in ("approved", "active"):
-        leave_role = interaction.guild.get_role(int(CONFIG["leave_role_id"]))
-        try:
-            if leave_role and leave_role in member.roles:
-                await member.remove_roles(
-                    leave_role,
-                    reason=f"Отпуск №{application_id} отменён руководством"
-                )
-            await member.edit(
-                nick=row["original_nick"],
-                reason=f"Отпуск №{application_id} отменён руководством"
-            )
-        except discord.Forbidden:
-            return await interaction.response.send_message(
-                "Не удалось снять роль «Отпуск» или восстановить ник. "
-                "Проверь права бота и положение его роли. Заявление не отменено.",
-                ephemeral=True
-            )
-
-    await execute(
-        "UPDATE vacations SET status='cancelled', finished_at=? WHERE id=?",
-        (datetime.now(TZ).isoformat(), application_id)
-    )
-
-    audit = interaction.guild.get_channel(int(CONFIG["hr_audit_channel_id"]))
-    if audit:
-        embed = discord.Embed(
-            title=f"🗂️ Кадровый аудит — заявление №{application_id} отменено",
-            color=discord.Color.orange()
-        )
-        embed.add_field(name="Участник", value=f"<@{row['user_id']}> • {row['full_name']}", inline=False)
-        embed.add_field(name="Подразделение", value=row["department"], inline=True)
-        embed.add_field(name="Причина отмены", value=reason[:1024], inline=False)
-        embed.add_field(
-            name="Отменил",
-            value=f"<@{interaction.user.id}> • {interaction.user.display_name}",
-            inline=False
-        )
-        await audit.send(
-            content=f"Заявление №{application_id} отменено пользователем <@{interaction.user.id}>.",
-            embed=embed,
-            allowed_mentions=discord.AllowedMentions(users=True, roles=False)
-        )
-
-    if member:
-        try:
-            await member.send(
-                f"ℹ️ Ваше заявление на отпуск №{application_id} отменено руководством.\n"
-                f"Причина: {reason}"
-            )
-        except discord.Forbidden:
-            pass
-
-    await interaction.response.send_message(
-        f"Заявление №{application_id} отменено. Участник сможет подать новое заявление.",
-        ephemeral=True
-    )
-
-
-async def finish_vacation(guild, row, member, reason="Плановое окончание"):
-    leave_role = guild.get_role(int(CONFIG["leave_role_id"]))
-    if leave_role and leave_role in member.roles:
-        try:
-            await member.remove_roles(leave_role, reason=reason)
-        except discord.Forbidden:
-            log.exception("Cannot remove leave role")
-    try:
-        await member.edit(nick=row["original_nick"], reason=reason)
-    except discord.Forbidden:
-        log.warning("Cannot restore nickname for %s", member.id)
-    await execute(
-        "UPDATE vacations SET status='finished', finished_at=? WHERE id=?",
-        (datetime.now(TZ).isoformat(), row["id"])
-    )
-    try:
-        await member.send(f"🏁 Ваш отпуск №{row['id']} завершён. Добро пожаловать обратно!")
-    except discord.Forbidden:
-        pass
-
-
-@tasks.loop(minutes=5)
-async def vacation_scheduler():
-    now = datetime.now(TZ)
-    today = now.date()
-    rows = await fetchall("SELECT * FROM vacations WHERE status IN ('approved','active')")
-    for row in rows:
-        guild = bot.get_guild(int(row["guild_id"]))
-        if not guild:
-            continue
-        member = guild.get_member(int(row["user_id"]))
-        if not member:
-            continue
-        start = date.fromisoformat(row["start_date"])
-        end = date.fromisoformat(row["end_date"])
-
-        if row["status"] == "approved" and today >= start:
-            leave_role = guild.get_role(int(CONFIG["leave_role_id"]))
-            try:
-                if leave_role and leave_role not in member.roles:
-                    await member.add_roles(leave_role, reason=f"Начало отпуска №{row['id']}")
-                await member.edit(nick=f"Отпуск {row['full_name']}"[:32], reason=f"Начало отпуска №{row['id']}")
-            except discord.Forbidden:
-                log.exception("Cannot activate vacation for %s", member.id)
-                continue
-            await execute(
-                "UPDATE vacations SET status='active', activated_at=? WHERE id=?",
-                (now.isoformat(), row["id"])
-            )
-            row = await fetchone("SELECT * FROM vacations WHERE id=?", (row["id"],))
-            await notify_once(guild, row, "start", f"🏖️ Сегодня начался ваш отпуск №{row['id']}. Не заходите в игру RMRP.")
-
-        if row["status"] == "active":
-            days_left = (end - today).days
-            if days_left in (3, 1):
-                await notify_once(
-                    guild, row, f"reminder_{days_left}",
-                    f"⏳ До окончания вашего отпуска №{row['id']} осталось {days_left} дн. Дата окончания: {fmt_date(row['end_date'])}."
-                )
-            if days_left == 0:
-                await notify_once(
-                    guild, row, "reminder_last_day",
-                    f"📅 Сегодня последний день вашего отпуска №{row['id']}. Завтра необходимо вернуться к обязанностям."
-                )
-            if today > end or (today == end and now.time() >= time(23, 59)):
-                await finish_vacation(guild, row, member)
-
-
-@vacation_scheduler.before_loop
-async def before_scheduler():
-    await bot.wait_until_ready()
-
 
 @bot.event
 async def on_ready():
-    await db_init()
-    bot.add_view(ApplyView())
-    pending = await fetchall("SELECT id, review_message_id FROM vacations WHERE status='pending' AND review_message_id IS NOT NULL")
-    for row in pending:
-        bot.add_view(ReviewView(int(row["id"])), message_id=int(row["review_message_id"]))
-    guild_obj = discord.Object(id=int(CONFIG["guild_id"]))
-    bot.tree.copy_global_to(guild=guild_obj)
-    await bot.tree.sync(guild=guild_obj)
-    if not vacation_scheduler.is_running():
-        vacation_scheduler.start()
-    log.info("Bot ready: %s", bot.user)
+    init_db()
+    if not getattr(bot, "_synced", False):
+        try:
+            await bot.tree.sync()
+            bot._synced = True
+        except Exception:
+            log.exception("Slash command sync failed")
+    log.info("Logged in as %s", bot.user)
+    if not getattr(bot, "_scheduler_started", False):
+        bot.loop.create_task(expiry_loop())
+        bot._scheduler_started = True
 
+@bot.event
+async def on_member_remove(member):
+    with db() as c:
+        rows = c.execute("SELECT * FROM applications WHERE guild_id=? AND user_id=? AND status='active'",
+                         (member.guild.id, member.id)).fetchall()
+        c.execute("UPDATE applications SET status='interrupted' WHERE guild_id=? AND user_id=? AND status IN ('active','approved')",
+                  (member.guild.id, member.id))
+        c.commit()
+    add_event(rows[0]["id"] if rows else None, member.guild.id, member.id, "Выход с сервера", "Сотрудник покинул Discord-сервер.")
 
-async def main():
-    if not TOKEN or TOKEN == "PASTE_BOT_TOKEN_HERE":
-        raise RuntimeError("Укажите токен в config.json или DISCORD_BOT_TOKEN.")
-    await db_init()
-    async with bot:
-        await bot.start(TOKEN)
+@bot.event
+async def on_member_update(before, after):
+    dept = role_name_for(after, CFG.get("department_roles", {})) or "Не определено"
+    rank = role_name_for(after, CFG.get("rank_roles", {})) or "Не определено"
+    if dept != role_name_for(before, CFG.get("department_roles", {})) or rank != role_name_for(before, CFG.get("rank_roles", {})):
+        with db() as c:
+            c.execute("""INSERT INTO members(guild_id,user_id,department,rank_name) VALUES(?,?,?,?)
+                         ON CONFLICT(guild_id,user_id) DO UPDATE SET department=excluded.department, rank_name=excluded.rank_name""",
+                      (after.guild.id, after.id, dept, rank))
+            c.commit()
+        add_event(None, after.guild.id, after.id, "Изменение звания", f"Подразделение: {dept}; звание: {rank}")
 
+async def expiry_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            with db() as c:
+                rows = c.execute("SELECT * FROM applications WHERE status='active'").fetchall()
+            for app in rows:
+                end = datetime.fromisoformat(app["end_at"])
+                if now() >= end:
+                    guild = bot.get_guild(app["guild_id"])
+                    member = guild.get_member(app["user_id"]) if guild else None
+                    if member:
+                        await end_vacation(member, app, "Автоматическое завершение")
+                    else:
+                        with db() as c:
+                            c.execute("UPDATE applications SET status='completed' WHERE id=?", (app["id"],)); c.commit()
+                        add_event(app["id"], app["guild_id"], app["user_id"], "Автоматическое завершение", "Сотрудник недоступен на сервере.")
+        except Exception:
+            log.exception("Expiry loop error")
+        await asyncio.sleep(60)
+
+@bot.tree.command(name="vacation", description="Открыть личную панель отпусков")
+async def vacation(interaction: discord.Interaction):
+    await interaction.response.send_message("**КАРАТЕЛИ | СИСТЕМА ОТПУСКОВ**\nВыбери нужное действие:", view=VacationPanel(), ephemeral=True)
+
+@bot.tree.command(name="vacation_admin", description="Открыть панель руководства семьи")
+async def vacation_admin(interaction: discord.Interaction):
+    if not is_lead(interaction.user):
+        await interaction.response.send_message("Доступ только для руководства семьи.", ephemeral=True); return
+    await interaction.response.send_message("**КАРАТЕЛИ | ПАНЕЛЬ РУКОВОДСТВА**", view=AdminPanel(), ephemeral=True)
+
+@bot.tree.command(name="vacation_setup", description="Опубликовать публичную панель отпусков")
+@app_commands.checks.has_permissions(administrator=True)
+async def vacation_setup(interaction: discord.Interaction):
+    await interaction.channel.send("**КАРАТЕЛИ | СИСТЕМА ОТПУСКОВ**\nДля подачи заявления нажмите кнопку ниже.", view=VacationPanel())
+    await interaction.response.send_message("Панель опубликована.", ephemeral=True)
+
+@bot.tree.error
+async def on_app_command_error(interaction, error):
+    log.exception("Command error", exc_info=error)
+    msg = "Произошла ошибка. Проверь права бота и настройки config.json."
+    if interaction.response.is_done():
+        await interaction.followup.send(msg, ephemeral=True)
+    else:
+        await interaction.response.send_message(msg, ephemeral=True)
+
+def main():
+    init_db()
+    token = os.getenv("DISCORD_TOKEN") or CFG.get("discord_token")
+    if not token or token == "PASTE_DISCORD_BOT_TOKEN_HERE":
+        raise RuntimeError("Укажи DISCORD_TOKEN в переменных окружения Bothost или config.json.")
+    bot.run(token)
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
